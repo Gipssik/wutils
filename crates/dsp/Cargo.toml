@@ -1,0 +1,9 @@
+[package]
+name = "wutils-dsp"
+description = "The mic enhancer's voice chain, shared by the app and the audio-engine APO."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true

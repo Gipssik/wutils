@@ -7,7 +7,7 @@
 
 import { ComboBox, Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 
-export enum ItemKind { header, toggle, choice, button, info }
+export enum ItemKind { header, toggle, choice, button, info, hotkey, slider, meter }
 
 export struct SettingItem {
     id: string,
@@ -22,8 +22,16 @@ export struct SettingItem {
     checked: bool,
     choices: [string],
     current: int,
-    // Button label for `button` items.
+    // Button label for `button` items; the shortcut text for `hotkey` items
+    // (whose `checked` means "recording").
     action: string,
+    // `slider` items. `unit` picks the value format: "Hz" (log scale, shown
+    // as kHz above 1000), "dB", "dB+" (signed), ":1" (ratio).
+    value: float,
+    minimum: float,
+    maximum: float,
+    step: float,
+    unit: string,
 }
 
 export struct NavPage {
@@ -153,6 +161,221 @@ component AccentButton inherits Rectangle {
     }
 }
 
+// Fluent-style slider in the brand accent (std `Slider` follows the system
+// accent). Frequencies use a log scale. `moved` fires while dragging, `released`
+// once at the end (the app saves then).
+component AccentSlider inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    in property <float> step: 1;
+    in property <bool> log-scale;
+    in-out property <float> value;
+    callback moved(float);
+    callback released(float);
+
+    property <length> knob: 18px;
+    property <float> span: log-scale ? Math.ln(maximum / minimum) : maximum - minimum;
+    property <float> t: clamp(log-scale ? Math.ln(max(value, minimum) / minimum) / span : (value - minimum) / span, 0, 1);
+
+    function value-at(x: length) -> float {
+        let p = clamp((x - knob / 2) / (root.width - knob), 0, 1);
+        let raw = log-scale ? minimum * Math.pow(maximum / minimum, p) : minimum + p * span;
+        let snapped = log-scale ? (raw < 1000 ? round(raw) : round(raw / 10) * 10) : round(raw / step) * step;
+        return clamp(snapped, minimum, maximum);
+    }
+    function nudge(dir: float) {
+        let delta = log-scale ? (value < 1000 ? 10 : 100) : step;
+        root.value = clamp(value + dir * delta, minimum, maximum);
+        root.moved(root.value);
+        root.released(root.value);
+    }
+
+    height: 32px;
+    min-width: 160px;
+    accessible-role: slider;
+    accessible-value: value;
+    accessible-value-minimum: minimum;
+    accessible-value-maximum: maximum;
+    accessible-enabled: enabled;
+
+    // Track
+    Rectangle {
+        x: knob / 2;
+        width: parent.width - knob;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.dark ? #ffffff8b : #0000008b;
+        opacity: 0.45;
+    }
+    // Filled part
+    Rectangle {
+        x: knob / 2;
+        width: (parent.width - knob) * t;
+        height: 4px;
+        border-radius: 2px;
+        background: enabled ? Theme.accent : Theme.text-disabled;
+    }
+    // Knob: a ring with an accent dot that grows on hover.
+    Rectangle {
+        x: (parent.width - knob) * t;
+        width: knob;
+        height: knob;
+        border-radius: knob / 2;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        Rectangle {
+            width: touch.pressed ? 10px : touch.has-hover ? 12px : 10px;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: enabled ? (touch.pressed ? Theme.accent-pressed : Theme.accent) : Theme.text-disabled;
+            animate width { duration: 100ms; }
+        }
+    }
+
+    // Keyboard (arrows) on the outside, so pointer events reach the TouchArea.
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow || e.text == Key.DownArrow) {
+                nudge(-1);
+                return accept;
+            }
+            if (e.text == Key.RightArrow || e.text == Key.UpArrow) {
+                nudge(1);
+                return accept;
+            }
+            reject
+        }
+
+        touch := TouchArea {
+            enabled: root.enabled;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    focus.focus();
+                    root.value = value-at(self.mouse-x);
+                    root.moved(root.value);
+                }
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                    root.released(root.value);
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    let v = value-at(self.mouse-x);
+                    if (v != root.value) {
+                        root.value = v;
+                        root.moved(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Two thin level bars (dBFS, −60..0).
+component LevelMeter inherits VerticalLayout {
+    in property <float> input-db;
+    in property <float> output-db;
+    spacing: 6px;
+    width: 260px;
+
+    for row in [{ label: "In", db: input-db }, { label: "Out", db: output-db }]: HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: row.label;
+            width: 26px;
+            font-size: 11px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.dark ? #ffffff1a : #0000001a;
+            horizontal-stretch: 1;
+            Rectangle {
+                x: 0;
+                width: parent.width * clamp((row.db + 60) / 60, 0, 1);
+                border-radius: 3px;
+                background: row.db > -3 ? #e81123 : Theme.accent;
+                animate width { duration: 60ms; }
+            }
+        }
+        Text {
+            text: row.db <= -60 ? "\u{2013}" : round(row.db) + " dB";
+            width: 44px;
+            font-size: 11px;
+            color: Theme.text-secondary;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A recorded shortcut, shown as a key chip: click it, then press the keys.
+component HotkeyChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> recording;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: 32px;
+    min-width: 150px;
+    border-radius: 4px;
+    border-width: recording ? 2px : 1px;
+    border-color: recording ? Theme.accent : Theme.card-border;
+    background: touch.has-hover ? Theme.control-hover : Theme.dark ? #ffffff0f : #ffffffb3;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Icon {
+            text: "\u{E765}";
+            font-size: 14px;
+            color: recording ? Theme.accent : Theme.text-secondary;
+        }
+        Text {
+            text: recording ? "Press the keys\u{2026}" : root.text;
+            font-size: 13px;
+            font-weight: recording ? 400 : 600;
+            color: recording ? Theme.text-secondary : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.control-hover : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    Icon {
+        text: root.icon;
+        font-size: 14px;
+        color: Theme.text-secondary;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
 component NavItem inherits Rectangle {
     in property <string> icon;
     in property <string> title;
@@ -216,11 +439,17 @@ component Badge inherits Rectangle {
 component SettingCard inherits Rectangle {
     in property <SettingItem> item;
     in property <bool> show-page;
+    in property <float> meter-in;
+    in property <float> meter-out;
     in-out property <bool> checked;
     in-out property <int> current;
+    in-out property <float> value;
     callback toggled(bool);
     callback selected(int);
     callback action();
+    callback remove();
+    callback slider-moved(float);
+    callback slider-released(float);
 
     border-radius: 6px;
     border-width: 1px;
@@ -238,10 +467,11 @@ component SettingCard inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 18px;
+        // Sliders are a stage's settings: indented under its toggle.
+        padding-left: item.kind == ItemKind.slider ? 44px : 18px;
         padding-right: 18px;
-        padding-top: 13px;
-        padding-bottom: 13px;
+        padding-top: item.kind == ItemKind.slider ? 6px : 13px;
+        padding-bottom: item.kind == ItemKind.slider ? 6px : 13px;
         spacing: 16px;
 
         VerticalLayout {
@@ -302,17 +532,77 @@ component SettingCard inherits Rectangle {
                 clicked => { root.action(); }
             }
         }
+        if item.kind == ItemKind.hotkey: HorizontalLayout {
+            alignment: end;
+            spacing: 4px;
+            VerticalLayout {
+                alignment: center;
+                HotkeyChip {
+                    text: item.action;
+                    recording: item.checked;
+                    enabled: item.enabled;
+                    clicked => { root.action(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: "\u{E74D}";
+                    label: "Remove shortcut";
+                    clicked => { root.remove(); }
+                }
+            }
+        }
+        if item.kind == ItemKind.slider: HorizontalLayout {
+            spacing: 12px;
+            width: 340px;
+            AccentSlider {
+                horizontal-stretch: 1;
+                enabled: item.enabled;
+                minimum: item.minimum;
+                maximum: item.maximum;
+                step: item.step;
+                log-scale: item.unit == "Hz";
+                value <=> root.value;
+                moved(v) => { root.slider-moved(v); }
+                released(v) => { root.slider-released(v); }
+            }
+            Text {
+                width: 64px;
+                font-size: 13px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                color: item.enabled ? Theme.text : Theme.text-disabled;
+                text: item.unit == "Hz" ? (root.value >= 1000 ? (round(root.value / 100) / 10) + " kHz" : round(root.value) + " Hz")
+                    : item.unit == ":1" ? (round(root.value * 10) / 10) + ":1"
+                    : item.unit == "dB+" ? (root.value > 0 ? "+" : "") + (round(root.value * 10) / 10) + " dB"
+                    : (round(root.value * 10) / 10) + " " + item.unit;
+            }
+        }
+        if item.kind == ItemKind.meter: VerticalLayout {
+            alignment: center;
+            LevelMeter {
+                input-db: root.meter-in;
+                output-db: root.meter-out;
+            }
+        }
     }
 }
 
 component ItemView inherits VerticalLayout {
     in property <SettingItem> item;
     in property <bool> show-page;
+    in property <float> meter-in;
+    in property <float> meter-out;
     in-out property <bool> checked;
     in-out property <int> current;
+    in-out property <float> value;
     callback toggled(bool);
     callback selected(int);
     callback action();
+    callback remove();
+    callback slider-moved(float);
+    callback slider-released(float);
 
     if item.kind == ItemKind.header: Text {
         text: item.title;
@@ -326,11 +616,17 @@ component ItemView inherits VerticalLayout {
     if item.kind != ItemKind.header: SettingCard {
         item: root.item;
         show-page: root.show-page;
+        meter-in: root.meter-in;
+        meter-out: root.meter-out;
         checked <=> root.checked;
         current <=> root.current;
+        value <=> root.value;
         toggled(v) => { root.toggled(v); }
         selected(i) => { root.selected(i); }
         action => { root.action(); }
+        remove => { root.remove(); }
+        slider-moved(v) => { root.slider-moved(v); }
+        slider-released(v) => { root.slider-released(v); }
     }
 }
 
@@ -384,12 +680,18 @@ export component AppWindow inherits Window {
     in property <[SettingItem]> items;
     in property <Banner> banner;
     in property <string> version;
+    // Mic level (dBFS) for `meter` items, updated by a timer in Rust.
+    in property <float> meter-in: -60;
+    in property <float> meter-out: -60;
 
     callback page-selected(int);
     callback search-changed(string);
     callback toggled(string, bool);
     callback choice-selected(string, int);
     callback action(string);
+    callback remove(string);
+    callback slider-moved(string, float);
+    callback slider-released(string, float);
     callback banner-action();
 
     HorizontalLayout {
@@ -477,11 +779,17 @@ export component AppWindow inherits Window {
                     for item in root.items: ItemView {
                         item: item;
                         show-page: root.searching;
+                        meter-in: root.meter-in;
+                        meter-out: root.meter-out;
                         checked <=> item.checked;
                         current <=> item.current;
+                        value <=> item.value;
                         toggled(v) => { root.toggled(item.id, v); }
                         selected(i) => { root.choice-selected(item.id, i); }
                         action => { root.action(item.id); }
+                        remove => { root.remove(item.id); }
+                        slider-moved(v) => { root.slider-moved(item.id, v); }
+                        slider-released(v) => { root.slider-released(item.id, v); }
                     }
 
                     if root.items.length == 0: Text {

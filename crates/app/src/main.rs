@@ -6,10 +6,15 @@
 
 slint::include_modules!();
 
+mod apo_setup;
+mod audiodev;
 mod features;
+mod hotkeys;
 mod inject;
 mod keepactive;
+mod mic;
 mod model;
+mod osd;
 mod settings;
 mod shellreg;
 mod startup;
@@ -23,6 +28,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, SharedString};
+use wutils_dsp as dsp;
 use wutils_core::display::{self, Monitor};
 
 use settings::Settings;
@@ -31,15 +37,27 @@ use settings::Settings;
 struct State {
     settings: Settings,
     monitors: Vec<Monitor>,
+    audio: model::AudioDevices,
+    view: model::View,
     pages: Vec<model::Page>,
     page: usize,
     query: String,
+    /// A slider is being dragged: don't re-render (it would end the drag).
+    dragging: bool,
 }
 
 impl State {
     fn rebuild_pages(&mut self) {
         self.monitors = display::monitors();
-        self.pages = model::pages(&self.settings, &self.monitors);
+        self.audio = model::AudioDevices::load();
+        self.pages = model::pages(&self.settings, &self.monitors, &self.audio, &self.view);
+    }
+
+    /// Persists the settings and refreshes the pages after a change.
+    fn commit(&mut self) -> Settings {
+        let _ = self.settings.save();
+        self.rebuild_pages();
+        self.settings.clone()
     }
 }
 
@@ -61,6 +79,14 @@ const RESTART_FOR_MENU: &str = "Restart Explorer to apply the context menu chang
 const RESTART_FOR_UPDATE: &str = "Restart Explorer to finish updating Wutils.";
 
 fn main() -> Result<(), slint::PlatformError> {
+    // The elevated copy that installs/removes the mic enhancer's APO.
+    if let Some(code) = apo_setup::run_from_args() {
+        std::process::exit(code);
+    }
+    // The short-lived copy that records a device shortcut (`hotkeys::record`).
+    if std::env::args().nth(1).as_deref() == Some(hotkeys::RECORD_ARG) {
+        std::process::exit(hotkeys::run_recorder());
+    }
     // Launched at sign-in (`--minimized` is what older versions registered).
     let autostart = std::env::args().any(|a| a == startup::AUTOSTART_ARG || a == "--minimized");
     // A sign-in launch that finds Wutils already running just exits; a user
@@ -91,7 +117,16 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
 
-    let mut initial = State { settings, monitors: Vec::new(), pages: Vec::new(), page: 0, query: String::new() };
+    let mut initial = State {
+        settings,
+        monitors: Vec::new(),
+        audio: model::AudioDevices::default(),
+        view: model::View::default(),
+        pages: Vec::new(),
+        page: 0,
+        query: String::new(),
+        dragging: false,
+    };
     initial.rebuild_pages();
     let start_minimized = autostart || initial.settings.general.start_minimized;
     let state = Rc::new(RefCell::new(initial));
@@ -107,6 +142,7 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_banner(&ui, &signals);
 
     wire_callbacks(&ui, &state, &signals);
+    let _meter = start_meter_timer(&ui, &state);
 
     // Closing the window hides to tray instead of quitting.
     {
@@ -181,6 +217,8 @@ fn wire_callbacks(ui: &AppWindow, state: &Rc<RefCell<State>>, signals: &Signals)
         ui.on_page_selected(move |index| {
             state.borrow_mut().page = index.max(0) as usize;
             state.borrow_mut().query.clear();
+            // Devices may have come and gone since the last render.
+            state.borrow_mut().rebuild_pages();
             if let Some(ui) = weak.upgrade() {
                 render(&ui, &state);
             }
@@ -228,6 +266,9 @@ fn wire_callbacks(ui: &AppWindow, state: &Rc<RefCell<State>>, signals: &Signals)
                 s.rebuild_pages();
                 features::apply_taskbar_async(s.settings.clone());
             }
+            if id.starts_with("sound.") || id.starts_with("mic.") {
+                apply_audio_choice(&id, index, &state);
+            }
             if id == "presence.interval" {
                 let mut s = state.borrow_mut();
                 if let Some(&(secs, _)) = keepactive::INTERVALS.get(index.max(0) as usize) {
@@ -246,12 +287,88 @@ fn wire_callbacks(ui: &AppWindow, state: &Rc<RefCell<State>>, signals: &Signals)
     // Buttons.
     {
         let signals = signals.clone();
+        let state = state.clone();
         let weak = ui.as_weak();
         ui.on_action(move |id| {
             if id == "updates.check"
                 && let Some(ui) = weak.upgrade() {
                     spawn_update_check(&ui, &signals);
                 }
+            if id == "mic.install" || id == "mic.uninstall" {
+                run_apo_setup(id == "mic.install", &state, &weak);
+            }
+            if id == "mic.soundsettings" {
+                open_url("ms-settings:sound");
+            }
+            if id == "sound.add" {
+                let snapshot = {
+                    let mut s = state.borrow_mut();
+                    s.settings.sound.shortcuts.push(settings::DeviceShortcut::default());
+                    s.commit()
+                };
+                features::apply_sound(&snapshot);
+                let index = snapshot.sound.shortcuts.len() - 1;
+                start_recording(index, &state, &weak);
+            }
+            if let Some(index) = shortcut_index(&id, "keys") {
+                start_recording(index, &state, &weak);
+            }
+            if let Some(ui) = weak.upgrade() {
+                render(&ui, &state);
+            }
+        });
+    }
+
+    // Remove buttons (device shortcuts).
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_remove(move |id| {
+            let Some(index) = shortcut_index(&id, "keys") else { return };
+            let snapshot = {
+                let mut s = state.borrow_mut();
+                if index >= s.settings.sound.shortcuts.len() {
+                    return;
+                }
+                s.settings.sound.shortcuts.remove(index);
+                s.view.recording = None;
+                s.commit()
+            };
+            features::apply_sound(&snapshot);
+            if let Some(ui) = weak.upgrade() {
+                render(&ui, &state);
+            }
+        });
+    }
+
+    // Sliders (mic chain): live while dragging, saved on release.
+    {
+        let state = state.clone();
+        ui.on_slider_moved(move |id, value| {
+            let mut s = state.borrow_mut();
+            s.dragging = true;
+            if let Some(v) = model::chain_value(&mut s.settings.mic.chain, &id) {
+                *v = model::snap(&id, value);
+            }
+            features::apply_mic(&s.settings);
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_slider_released(move |id, value| {
+            {
+                let mut s = state.borrow_mut();
+                s.dragging = false;
+                if let Some(v) = model::chain_value(&mut s.settings.mic.chain, &id) {
+                    *v = model::snap(&id, value);
+                }
+                let snapshot = s.commit();
+                features::apply_mic(&snapshot);
+            }
+            if let Some(ui) = weak.upgrade() {
+                render(&ui, &state);
+            }
         });
     }
 
@@ -316,7 +433,24 @@ fn apply_toggle(id: &str, value: bool, state: &Rc<RefCell<State>>, signals: &Sig
             "general.startup" => s.settings.general.start_with_windows = value,
             "general.minimized" => s.settings.general.start_minimized = value,
             "presence.keep" => s.settings.presence.keep_active = value,
-            _ => {}
+            "sound.notify" => s.settings.sound.notify = value,
+            "mic.enhance" => {
+                s.settings.mic.enhance = value;
+                // Pin the mic it starts with, so a later change of the default
+                // mic doesn't change which one it's for.
+                if value && !s.settings.mic.source.is_set() {
+                    let audio = model::AudioDevices::load();
+                    if let Some(d) = features::default_real_mic(&audio.inputs) {
+                        s.settings.mic.source = (&d).into();
+                    }
+                }
+            }
+            "mic.listen" => mic::set_monitor(value),
+            other => {
+                if let Some(on) = model::chain_stage(&mut s.settings.mic.chain, other) {
+                    *on = value;
+                }
+            }
         }
         let _ = s.settings.save();
         s.rebuild_pages();
@@ -339,7 +473,196 @@ fn apply_toggle(id: &str, value: bool, state: &Rc<RefCell<State>>, signals: &Sig
             features::set_startup(snapshot.general.start_with_windows);
         }
         "presence.keep" => features::apply_keep_active(&snapshot),
+        "sound.notify" => features::apply_sound(&snapshot),
+        "mic.listen" => {}
+        _ if id.starts_with("mic.") => features::apply_mic(&snapshot),
         _ => {}
+    }
+}
+
+/// `sound.<index>.<field>` → index, when the field matches.
+fn shortcut_index(id: &str, field: &str) -> Option<usize> {
+    let rest = id.strip_prefix("sound.")?;
+    let (index, f) = rest.split_once('.')?;
+    (f == field).then(|| index.parse().ok()).flatten()
+}
+
+/// Dropdowns on the Sound and Microphone pages.
+fn apply_audio_choice(id: &str, index: i32, state: &Rc<RefCell<State>>) {
+    let mut s = state.borrow_mut();
+    let s = &mut *s;
+    let mut sound_changed = false;
+    let mut mic_changed = false;
+    if let Some(i) = shortcut_index(id, "out")
+        && let Some(sc) = s.settings.sound.shortcuts.get_mut(i)
+    {
+        sc.output = model::device_at(&s.audio.outputs, &sc.output, true, index);
+        sound_changed = true;
+    }
+    if let Some(i) = shortcut_index(id, "in")
+        && let Some(sc) = s.settings.sound.shortcuts.get_mut(i)
+    {
+        sc.input = model::device_at(&s.audio.inputs, &sc.input, true, index);
+        sound_changed = true;
+    }
+    match id {
+        "mic.source" => {
+            let mics = s.audio.real_mics();
+            s.settings.mic.source = model::device_at(&mics, &s.settings.mic.source, false, index);
+            mic_changed = true;
+        }
+        "mic.preset" => {
+            if let Some((_, make)) = dsp::PRESETS.get(index.max(0) as usize) {
+                s.settings.mic.chain = make();
+                mic_changed = true;
+            }
+        }
+        _ => {}
+    }
+    let snapshot = s.commit();
+    if sound_changed {
+        features::apply_sound(&snapshot);
+    }
+    if mic_changed {
+        features::apply_mic(&snapshot);
+    }
+}
+
+/// Records a new key combination for device shortcut `index`.
+fn start_recording(index: usize, state: &Rc<RefCell<State>>, weak: &slint::Weak<AppWindow>) {
+    {
+        let mut s = state.borrow_mut();
+        s.view.recording = Some(index);
+        s.rebuild_pages();
+    }
+    let weak = weak.clone();
+    hotkeys::record(Box::new(move |hotkey| {
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(state) = UI_STATE.with(|s| s.borrow().clone()) else { return };
+            let snapshot = {
+                let mut s = state.borrow_mut();
+                s.view.recording = None;
+                if let Some(hotkey) = hotkey {
+                    // One combination, one shortcut: take it from any other.
+                    for (i, sc) in s.settings.sound.shortcuts.iter_mut().enumerate() {
+                        if i != index && sc.hotkey == hotkey {
+                            sc.hotkey = settings::Hotkey::default();
+                        }
+                    }
+                    if let Some(sc) = s.settings.sound.shortcuts.get_mut(index) {
+                        sc.hotkey = hotkey;
+                    }
+                }
+                s.settings.clone()
+            };
+            features::apply_sound(&snapshot);
+            state.borrow_mut().commit();
+            if let Some(ui) = weak.upgrade() {
+                render(&ui, &state);
+            }
+        });
+    }));
+}
+
+/// Installs (or moves/updates) the APO on the chosen mic, or removes it, via
+/// the elevated copy of the app. The UAC prompt and the audio restart take a
+/// while, so it runs off the UI thread.
+fn run_apo_setup(install: bool, state: &Rc<RefCell<State>>, weak: &slint::Weak<AppWindow>) {
+    let args = {
+        let mut s = state.borrow_mut();
+        if s.view.apo_busy {
+            return;
+        }
+        let args = if install {
+            let Some(source) = features::mic_source(&s.settings, &s.audio.inputs) else { return };
+            // Pin it: the effect lives on this mic from now on.
+            s.settings.mic.source = (&source).into();
+            let sid = startup::current_user_sid().unwrap_or_default();
+            format!("{} {} {sid}", apo_setup::INSTALL_ARG, source.id)
+        } else {
+            apo_setup::UNINSTALL_ARG.to_string()
+        };
+        s.view.apo_busy = true;
+        s.view.apo_error = None;
+        s.commit();
+        args
+    };
+    if let Some(ui) = weak.upgrade() {
+        render(&ui, state);
+    }
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = apo_setup::run_elevated(&args);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(state) = UI_STATE.with(|s| s.borrow().clone()) else { return };
+            let snapshot = {
+                let mut s = state.borrow_mut();
+                s.view.apo_busy = false;
+                match result {
+                    // Installed: that's a yes to enhancing.
+                    Ok(()) if install => s.settings.mic.enhance = true,
+                    Ok(()) => {}
+                    Err(message) => s.view.apo_error = Some(message),
+                }
+                s.commit()
+            };
+            features::apply_mic(&snapshot);
+            if let Some(ui) = weak.upgrade() {
+                render(&ui, &state);
+            }
+        });
+    });
+}
+
+/// Feeds the mic level meter and re-renders when the enhancer's status changes.
+fn start_meter_timer(ui: &AppWindow, state: &Rc<RefCell<State>>) -> slint::Timer {
+    const FLOOR_DB: f32 = -60.0;
+    /// Meter fall per tick (peak-meter ballistics).
+    const DECAY_DB: f32 = 1.5;
+    let timer = slint::Timer::default();
+    let weak = ui.as_weak();
+    let state = state.clone();
+    let mut levels = (FLOOR_DB, FLOOR_DB);
+    let mut status_seen = mic::status_generation();
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(50), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let visible = ui.window().is_visible();
+
+        // Record the mic only while the meter is on screen or listening is on:
+        // an open stream lights Windows' "microphone in use" indicator.
+        let source = {
+            let s = state.borrow();
+            let on_mic_page = s.query.is_empty() && s.pages.get(s.page).is_some_and(|p| p.title == "Microphone");
+            let wanted = (visible && on_mic_page) || mic::monitor();
+            wanted.then(|| features::mic_source(&s.settings, &s.audio.inputs).map(|d| d.id)).flatten()
+        };
+        mic::apply(source);
+        if !visible {
+            return;
+        }
+        let (peak_in, peak_out) = mic::take_peaks();
+        let to_db = |x: f32| (20.0 * x.max(1e-6).log10()).max(FLOOR_DB);
+        levels.0 = to_db(peak_in).max(levels.0 - DECAY_DB);
+        levels.1 = to_db(peak_out).max(levels.1 - DECAY_DB);
+        ui.set_meter_in(levels.0);
+        ui.set_meter_out(levels.1);
+
+        let generation = mic::status_generation();
+        if generation != status_seen && !state.borrow().dragging {
+            status_seen = generation;
+            state.borrow_mut().rebuild_pages();
+            render(&ui, &state);
+        }
+    });
+    timer
+}
+
+fn open_url(url: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
     }
 }
 

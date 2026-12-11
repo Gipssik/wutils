@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 wutils-core.workspace = true
+wutils-dsp.workspace = true
 windows.workspace = true
 # raw-window-handle-06: the window's HWND, to bring it to the front.
 slint = { workspace = true, features = ["raw-window-handle-06"] }

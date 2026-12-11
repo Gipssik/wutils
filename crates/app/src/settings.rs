@@ -14,6 +14,70 @@ pub struct Settings {
     pub updates: Updates,
     pub general: General,
     pub presence: Presence,
+    pub sound: Sound,
+    pub mic: Mic,
+}
+
+/// A saved audio endpoint: its id plus the name it had, shown while it's unplugged.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct DeviceRef {
+    pub id: String,
+    pub name: String,
+}
+
+impl DeviceRef {
+    pub fn is_set(&self) -> bool {
+        !self.id.is_empty()
+    }
+}
+
+impl From<&crate::audiodev::Device> for DeviceRef {
+    fn from(d: &crate::audiodev::Device) -> Self {
+        Self { id: d.id.clone(), name: d.name.clone() }
+    }
+}
+
+/// A global shortcut: `MOD_*` flags (`RegisterHotKey`) plus a virtual-key code.
+/// `key == 0` means not set yet.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Hotkey {
+    pub modifiers: u32,
+    pub key: u32,
+}
+
+/// One device shortcut. An unset device means "don't change it".
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct DeviceShortcut {
+    pub hotkey: Hotkey,
+    pub output: DeviceRef,
+    pub input: DeviceRef,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Sound {
+    /// Show which devices a shortcut switched to.
+    pub notify: bool,
+    pub shortcuts: Vec<DeviceShortcut>,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self { notify: true, shortcuts: Vec::new() }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Mic {
+    /// Run the mic through the voice chain (the APO reads it from `apo.cfg`).
+    pub enhance: bool,
+    /// The microphone the effect is installed on.
+    pub source: DeviceRef,
+    pub chain: crate::dsp::ChainParams,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -101,5 +165,35 @@ impl Settings {
         std::fs::create_dir_all(config_dir())?;
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(config_path(), text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_settings_round_trip() {
+        let mut s = Settings::default();
+        s.sound.shortcuts.push(DeviceShortcut {
+            hotkey: Hotkey { modifiers: 3, key: 0x79 },
+            output: DeviceRef { id: "{0.0.0}.{a}".into(), name: "Speakers".into() },
+            input: DeviceRef::default(),
+        });
+        s.mic.enhance = true;
+        s.mic.chain.compressor.ratio = 4.5;
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.sound.shortcuts, s.sound.shortcuts);
+        assert_eq!(back.mic.chain, s.mic.chain);
+        assert!(back.mic.enhance && back.sound.notify);
+    }
+
+    #[test]
+    fn old_files_get_audio_defaults() {
+        let s: Settings = toml::from_str("[taskbar]\nmove_to_secondary = true\n").unwrap();
+        assert!(s.sound.notify && s.sound.shortcuts.is_empty());
+        assert!(!s.mic.enhance);
+        assert_eq!(s.mic.chain, crate::dsp::ChainParams::default());
     }
 }

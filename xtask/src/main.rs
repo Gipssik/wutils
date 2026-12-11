@@ -8,8 +8,9 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-/// Files that make up a release: the app plus the two DLLs it loads.
-const ARTIFACTS: &[&str] = &["wutils.exe", "wutils_shell.dll", "wutils_taskbar.dll"];
+/// Files that make up a release: the app, the two DLLs it loads into the
+/// shell, and the mic enhancer's APO (copied to Program Files on install).
+const ARTIFACTS: &[&str] = &["wutils.exe", "wutils_shell.dll", "wutils_taskbar.dll", "wutils_apo.dll"];
 const ASSET: &str = "wutils-x64.zip";
 
 fn main() {
@@ -48,6 +49,8 @@ fn dist() -> Result<(), String> {
         "wutils-shell",
         "-p",
         "wutils-taskbar",
+        "-p",
+        "wutils-apo",
     ]))?;
 
     let _ = std::fs::remove_dir_all(&dist);

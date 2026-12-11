@@ -1,0 +1,16 @@
+[package]
+name = "wutils-apo"
+description = "Audio processing object loaded by the Windows audio engine (audiodg.exe): the mic enhancer's voice chain, applied to the microphone itself."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "wutils_apo"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows.workspace = true
+windows-core = "0.62"
+wutils-core.workspace = true
+wutils-dsp.workspace = true

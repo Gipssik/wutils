@@ -1,6 +1,7 @@
 //! Shared, dependency-light helpers used by the app and by the DLLs that run
 //! inside `explorer.exe`. Nothing in here may panic on bad system state.
 
+pub mod apo;
 pub mod clsid;
 pub mod display;
 pub mod explorer;

@@ -5,7 +5,7 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::{self, Sender};
 
 use windows::Win32::Foundation::{FreeLibrary, RECT};
@@ -15,7 +15,8 @@ use wutils_core::clsid;
 use wutils_core::display::{self, Monitor};
 
 use crate::settings::Settings;
-use crate::{inject, keepactive, shellreg, startup, symbols};
+use crate::audiodev::{self, Device, Flow};
+use crate::{hotkeys, inject, keepactive, shellreg, startup, symbols};
 
 /// Directory the running executable lives in; DLLs sit next to it.
 pub fn exe_dir() -> PathBuf {
@@ -173,11 +174,64 @@ pub fn apply_keep_active(settings: &Settings) {
     keepactive::apply(settings.presence.keep_active, settings.presence.interval_secs);
 }
 
+/// Device shortcuts (see `hotkeys`).
+pub fn apply_sound(settings: &Settings) {
+    hotkeys::apply(&settings.sound.shortcuts, settings.sound.notify);
+}
+
+/// The microphone the enhancer is for: the saved one (kept while unplugged),
+/// else the default mic.
+pub fn mic_source(settings: &Settings, inputs: &[Device]) -> Option<Device> {
+    let m = &settings.mic;
+    if m.source.is_set() {
+        return Some(inputs.iter().find(|d| d.id == m.source.id).cloned().unwrap_or_else(|| Device {
+            id: m.source.id.clone(),
+            name: m.source.name.clone(),
+            adapter: String::new(),
+        }));
+    }
+    default_real_mic(inputs)
+}
+
+/// The default mic unless it's a virtual cable, else the first real one.
+pub fn default_real_mic(inputs: &[Device]) -> Option<Device> {
+    audiodev::default_device(Flow::Input)
+        .filter(|d| !d.is_virtual_cable())
+        .or_else(|| inputs.iter().find(|d| !d.is_virtual_cable()).cloned())
+}
+
+/// Publishes the enhancer's on/off switch and chain to the APO
+/// (`%ProgramData%\Wutils\apo.cfg`, polled by the audio engine). Called live
+/// while a slider moves; only writes when the bytes change. Idempotent.
+pub fn apply_mic(settings: &Settings) {
+    static LAST: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+    let bytes = wutils_dsp::wire::encode(settings.mic.enhance, &settings.mic.chain);
+    let mut last = LAST.lock().unwrap();
+    if last.as_ref() == Some(&bytes) {
+        return;
+    }
+    let path = wutils_core::apo::config_path();
+    if last.is_none() && std::fs::read(&path).is_ok_and(|old| old == bytes) {
+        *last = Some(bytes);
+        return;
+    }
+    // Write-then-rename, so the APO never reads half a file.
+    let _ = std::fs::create_dir_all(wutils_core::apo::data_dir());
+    let tmp = path.with_extension("cfg.tmp");
+    let written = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)).is_ok()
+        || std::fs::write(&path, &bytes).is_ok();
+    if written {
+        *last = Some(bytes);
+    }
+}
+
 /// Applies everything that can be set without restarting Explorer, on startup.
 /// (The classic-menu switch is applied separately so the UI can prompt.)
 pub fn apply_all_quiet(settings: &Settings) {
     let _ = apply_context_extensions(settings);
     apply_keep_active(settings);
+    apply_sound(settings);
+    apply_mic(settings);
     apply_taskbar_async(settings.clone());
     set_startup(settings.general.start_with_windows);
 }

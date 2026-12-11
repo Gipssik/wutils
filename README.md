@@ -26,7 +26,23 @@ Adds an **HDR** entry to the desktop right-click menu that turns HDR on or off
 for the display you clicked on. Displays that don't support HDR show a disabled
 entry labelled *not supported*.
 
-### 4. Auto-update (optional)
+### 4. Device shortcuts
+A lightweight SoundSwitch: add as many shortcuts as you like (e.g.
+`Ctrl + Alt + F10`), each switching to its own **output** and/or **input**
+device. A switch sets both the default and the *communications* device, and a
+small translucent note in the top-left corner shows what you switched to.
+
+### 5. Microphone enhancement
+Runs your mic through the chain radio stations use — **high-pass filter,
+downward expander, de-esser, EQ, compressor, limiter**, in that order — with
+presets, a slider for each stage's main settings, a before/after level meter
+and *Listen to myself*. The processing happens inside Windows' own audio
+engine, on the microphone itself, so every app hears the enhanced voice with no
+extra device to pick. Setting it up asks for administrator approval once (and
+again to move it to another mic or update it); Windows audio restarts for a
+few seconds while it installs.
+
+### 6. Auto-update (optional)
 When enabled, Wutils checks its GitHub Releases on startup, verifies the
 download's SHA-256, and installs it. Can be turned off; you can also check on
 demand.
@@ -73,6 +89,11 @@ Settings are stored at `%APPDATA%\Wutils\settings.toml`.
   menu handlers, registered per-user under `HKCU` (no admin needed).
 - **Classic menu** — a per-user registry key that shadows the Windows 11 menu's
   handler.
+- **Device shortcuts** — global hotkeys; switching uses the same (undocumented)
+  interface as the Sound control panel.
+- **Mic enhancement** — an audio processing object (`wutils_apo.dll`) attached
+  to your microphone in Windows' audio engine; ~1.3 ms of added latency. The
+  one part of Wutils that needs administrator rights (once, to install).
 
 See [CLAUDE.md](CLAUDE.md) for the full architecture.
 
@@ -90,6 +111,9 @@ which the in-app updater consumes.
   Windows 11 menu.
 - With the taskbar moved, the lock screen may appear on the taskbar's monitor
   rather than the real primary.
+- Mic enhancement: a driver or Windows update can reset the microphone's effect
+  settings (Wutils then offers to install it again), and apps that record in
+  "raw" mode bypass it.
 
 ## Roadmap
 

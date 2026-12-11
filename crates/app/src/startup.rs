@@ -186,7 +186,7 @@ fn xml_escape(text: &str) -> String {
 
 /// The signed-in user's SID as a string (`S-1-5-21-...`), which Task Scheduler
 /// accepts wherever it takes an account and which survives renames.
-fn current_user_sid() -> Option<String> {
+pub fn current_user_sid() -> Option<String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;

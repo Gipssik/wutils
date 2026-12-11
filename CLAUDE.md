@@ -11,9 +11,9 @@ only. Personal tool, not code-signed.
 
 ## Why this stack
 
-Two of the three features need code running **inside `explorer.exe`**:
+Two of the features need code running **inside `explorer.exe`**:
 context-menu entries are in-process COM DLLs, and the taskbar move is a hook
-DLL. That rules out .NET (unsupported for in-proc shell extensions) and Go
+DLL (and the mic enhancer is an APO DLL inside `audiodg.exe`). That rules out .NET (unsupported for in-proc shell extensions) and Go
 (runtime inside a host process). Rust gives native DLLs with memory safety, one
 language for the app + DLLs + updater, and a good base for the planned file
 browser. The `windows` crate covers Win32/COM/DisplayConfig/registry.
@@ -23,17 +23,20 @@ browser. The `windows` crate covers Win32/COM/DisplayConfig/registry.
 ```
 crates/
   core/      wutils-core   — shared Win32 helpers (no deps beyond `windows`)
+  dsp/       wutils-dsp    — the mic enhancer's voice chain (pure Rust)
   shell/     wutils_shell.dll   — in-proc COM context-menu handlers
   taskbar/   wutils_taskbar.dll — hook DLL loaded into the shell
+  apo/       wutils_apo.dll     — audio processing object loaded by audiodg.exe
   app/       wutils.exe    — Slint UI + tray + feature orchestration + updater
 xtask/       `cargo xtask dist` release packaging
 assets/      app icon
 ```
 
-`default-members` excludes `xtask` and `core` from bare `cargo build` noise;
-`cargo build` builds the exe + both DLLs. **The three output files must ship in
-the same directory** — the app resolves the DLLs next to its own exe
-(`features::exe_dir`).
+`default-members` excludes `xtask`, `core` and `dsp` from bare `cargo build`
+noise; `cargo build` builds the exe + the three DLLs (`cargo test --workspace
+--exclude xtask` runs every crate's tests). **The four output files must ship
+in the same directory** — the app resolves the DLLs next to its own exe
+(`features::exe_dir`); the APO installer copies `wutils_apo.dll` from there.
 
 Build config of note (`.cargo/config.toml`): `+crt-static` so the DLLs load into
 Explorer without needing a VC++ redistributable. Release profile uses fat LTO.
@@ -47,9 +50,12 @@ Explorer without needing a VC++ redistributable. Release profile uses fat LTO.
   user's registry. Changing one orphans existing registrations. Add new GUIDs,
   don't edit old ones.
 - **Per-user only.** All registry writes go to `HKCU` (`core::reg` only opens
-  `HKEY_CURRENT_USER`). No elevation, ever. (The one non-registry system
-  object is the start-with-Windows logon task, registered for the current
-  user's SID only — a standard user may do that.)
+  `HKEY_CURRENT_USER`). No elevation — with **one** explicit exception: the
+  mic enhancer's APO, which the audio engine only loads from HKLM. That lives
+  entirely in `app/src/apo_setup.rs`, runs in a separate elevated copy of the
+  exe that the user starts from the Microphone page (UAC), and nowhere else.
+  (The one other system object is the start-with-Windows logon task,
+  registered for the current user's SID only — a standard user may do that.)
 - **Idempotent apply.** `features::apply_*` run on startup *and* on every change;
   they must converge, not accumulate.
 
@@ -169,6 +175,113 @@ item that pauses/resumes it (`keepactive::set_paused`, read straight from the
 tray thread — atomics only). The pause is runtime-only: it doesn't touch the
 saved setting and ends on app restart or when the feature is re-enabled.
 
+### Device shortcuts (`app/src/{hotkeys,audiodev,osd}.rs`)
+A partial SoundSwitch: each shortcut (`settings.sound.shortcuts`) has a key
+combination plus an output and/or input device ("Don't change" = unset). A
+switch makes the device the default for **all three roles** (console,
+multimedia, communications) through `IPolicyConfig` — undocumented, the same
+interface the Sound control panel and SoundSwitch use. `audiodev::set_default`
+calls `SetDefaultEndpoint` through its raw vtable slot (13), so the interface's
+per-Windows-version declaration differences don't matter.
+
+One thread (`hotkeys::run`, a message-only window) owns `RegisterHotKey`, the
+switching (COM STA), and the notification. `hotkeys::apply` re-registers with a
+`SendMessageTimeout` so the UI can then show "Used by another app" for a
+combination `RegisterHotKey` refused. **Recording** a shortcut uses a
+temporary `WH_KEYBOARD_LL` hook rather than reading Slint key events: it gets
+real VK codes on any layout (Cyrillic included) and swallows the keys — key-ups
+too, until everything is released — so `Win + …` doesn't open Start and an
+existing shortcut doesn't fire. The hook lives in a **child process**
+(`wutils.exe --record-shortcut`, handled first thing in `main`, prints
+`<mods> <vk>` to a pipe): while a window of the app's own process is on screen,
+Windows never calls a low-level hook installed in that process — the recording
+field just sat waiting. Shortcuts need Ctrl/Alt/Win unless the key is an F-key
+(Shift alone would eat capital letters).
+
+The notification (`osd.rs`) is a layered, click-through, no-activate topmost
+window in the primary display's top-left corner. GDI draws the text as coverage
+masks (glyphs → red channel, text → blue, grayscale AA on black) and we compose
+the premultiplied pixels ourselves, so the panel is translucent but the text is
+opaque. It fades out after ~2 s.
+
+### Mic enhancer (`crates/{dsp,apo}`, `app/src/{apo_setup,mic}.rs`)
+A radio-style voice chain applied to the real mic, in this fixed order:
+high-pass (4th-order Butterworth) → downward expander (with hold) → split-band
+de-esser (Linkwitz–Riley crossover, so the bands sum back flat) → 4-band EQ
+(warmth/mud/presence bells + air shelf) → soft-knee compressor + makeup →
+look-ahead limiter. All in `wutils-dsp`, plain arithmetic on preallocated
+state, unit-tested, sample rate per `Chain`; parameters are
+`settings.mic.chain` and three presets.
+
+**It runs inside Windows' audio engine** as an audio processing object:
+`wutils_apo.dll` (`crates/apo`) is a COM class (`clsid::VOICE_APO`) that
+`audiodg.exe` loads as the chosen mic's **stream effect (SFX)**, so every app
+recording from that mic gets the processed voice — no virtual device. It
+processes float PCM at any rate/channel count (one `Chain` per channel), in
+place or not, and passes `BUFFER_SILENT` through. Same rules as the shell DLLs
+plus real-time ones: every entry point is `catch_unwind`-guarded; `APOProcess`
+never allocates, does I/O or waits (`try_lock` on its state, which only config
+calls contend). Two things learned the hard way, both covered by
+`cargo test -p wutils-apo` (which drives it through COM):
+- **`audiodg` creates APOs aggregated** (non-null outer `IUnknown`).
+  `#[implement]` can't be aggregated — a factory answering
+  `CLASS_E_NOAGGREGATION` gets the DLL loaded and never used — so the APO
+  object (`apo/src/object.rs`) is hand-built: one vtable pointer per
+  interface, a non-delegating inner `IUnknown`, the rest delegating to outer.
+- **Never refuse a format the engine could convert around us.** For a format
+  that isn't float, or another channel count/rate than the opposite side
+  (e.g. a mono client of a stereo mic), answer `S_FALSE` + the float format we
+  can do (`media::float_like`). Refusing makes the engine build that client's
+  path *without* the effect.
+
+Parameters reach it through `%ProgramData%\Wutils\apo.cfg` (`wutils_core::apo`
+paths; `wutils_dsp::wire`: magic, version, 25 fixed `u32` words — on/off +
+every parameter). `features::apply_mic` writes it (tmp + rename, only when the
+bytes change — sliders call it live while dragging); a watcher thread in the
+APO polls it every 40 ms and publishes the words through a **seqlock of
+atomics**, which `APOProcess` reads without locking. `DllCanUnloadNow` says no
+once that thread runs. "Enhance" off = pass-through; the APO stays installed.
+`apo.debug` in that folder turns on `apo.log` (from the audio engine):
+instance creation, format negotiation, lock/unlock, and once a second how many
+buffers were processed with their peak in/out levels (real-time atomics, only
+counted while the marker exists).
+
+**The admin exception.** The audio engine only loads effects registered under
+HKLM and attached to an endpoint's `FxProperties` — the one thing in Wutils
+that needs elevation, done by a separate elevated copy of the exe
+(`apo_setup::run_elevated` → UAC → `wutils.exe --apo-install <device id>
+<user SID>` / `--apo-uninstall`, handled first thing in `main`). Install:
+stops `Audiosrv` (+ its running dependents, restarted after) so `audiodg` lets
+go of old copies; copies the DLL to `Program Files\Wutils\wutils_apo.<hash>.dll`
+(content-hashed, so a still-mapped old copy never shadows the new one);
+registers the CLSID + `AudioEngine\AudioProcessingObjects`; sets the mic's
+`PKEY_FX_StreamEffectClsid` (or prepends to `PKEY_CompositeFX_StreamEffectClsid`
+if the endpoint uses that), `PKEY_FX_Association` and the SFX
+default-processing mode; grants the user + LocalService modify on
+`%ProgramData%\Wutils`. The values it replaces are backed up once under
+`HKLM\SOFTWARE\Wutils\ApoBackup\{endpoint}` and restored when it moves to
+another mic or is removed. Administrators may set values on an endpoint's
+`FxProperties` but not create the key, so a mic without one can't take it. The
+result comes back through `%ProgramData%\Wutils\setup-result.txt` + exit code.
+`apo_setup::status` (no elevation) reads which endpoint lists our CLSID and
+whether the registered DLL's hash matches the one next to the app — after an
+app update the page offers "Update".
+
+The source is **fixed** to the mic picked on the Microphone page: device
+shortcuts only change the system defaults and never touch it.
+
+**Meter / listen** (`mic.rs`): records the mic like any app — normally (after
+effects: "Out", and what "Listen to myself" plays on the default speakers)
+and, where `PKEY_AudioDevice_RawProcessingSupported`, in RAW mode (bypasses
+SFX: "In"). An open capture stream lights Windows' mic-in-use indicator, so
+the 50 ms meter timer runs it only while the Microphone page is on screen or
+listening is on (`mic::apply(None)` otherwise).
+
+Caveats: a driver/Windows update may rewrite `FxProperties` (the page then
+offers Install again); "Audio enhancements: Off" for the mic
+(`PKEY_AudioEndpoint_Disable_SysFx`) makes the engine skip all effects (the
+page warns); apps recording in RAW mode bypass it.
+
 ### Updater (`app/src/update.rs`)
 Off unless enabled. Reads `releases/latest`, compares semver to
 `CARGO_PKG_VERSION`, downloads `wutils-x64.zip`, verifies its SHA-256 against the
@@ -226,13 +339,16 @@ The UI is **data-driven** — add features without touching `app.slint`:
 4. Implement the effect in `features.rs` (idempotent).
 
 Search and per-page rendering work automatically from the model. New *kinds* of
-control (beyond toggle/choice/button/info/header) are the only reason to edit
-`app.slint` / the `ItemKind` enum.
+control (beyond toggle/choice/button/info/header/hotkey/slider/meter) are the
+only reason to edit `app.slint` / the `ItemKind` enum. Sliders report `moved`
+(live) and `released` (save); their `unit` picks the format, and `"Hz"` is
+log-scaled.
 
 Colors: the brand accent is orange (`Theme.brand` #F7630C, the icon's color;
-`Theme.accent*` for controls). std-widgets' `Switch` / primary `Button` follow
-the *system* accent and Slint can't override it, so toggles and the banner
-button are our own `ToggleSwitch` / `AccentButton`. Use those, not std ones,
+`Theme.accent*` for controls). std-widgets' `Switch` / `Slider` / primary
+`Button` follow the *system* accent and Slint can't override it, so toggles,
+sliders and the banner button are our own `ToggleSwitch` / `AccentSlider` /
+`AccentButton`. Use those, not std ones,
 for anything accent-colored.
 
 ## Commands
